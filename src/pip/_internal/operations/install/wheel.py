@@ -469,17 +469,44 @@ class MissingCallableSuffix(InstallationError):
         )
 
 
-def _raise_for_invalid_entrypoint(specification):
-    # type: (str) -> None
+def _raise_for_invalid_entrypoint(specification, scripts_dir):
+    # type: (str, str) -> None
     entry = get_export_entry(specification)
-    if entry is not None and entry.suffix is None:
+    if entry is None:
+        return
+
+    if entry.suffix is None:
         raise MissingCallableSuffix(str(entry))
+
+    # distlib joins the entry point name onto the scripts directory, so a name
+    # with path separators or ``..`` components can resolve elsewhere. The
+    # script must resolve to a path strictly inside the scripts directory.
+    #
+    # The vendored distlib parses the entry point name with a character class
+    # that excludes path separators, so ``entry.name`` can be a truncated
+    # version of the name the wheel declared. Check the declared name as well,
+    # so a name that distlib would silently rewrite is rejected too.
+    declared_name = specification.split(' = ', 1)[0]
+    for name in (declared_name, entry.name):
+        dest = os.path.join(scripts_dir, name)
+        resolves_to_scripts_dir = (
+            os.path.abspath(dest) == os.path.abspath(scripts_dir)
+        )
+        if resolves_to_scripts_dir or not is_within_directory(
+            scripts_dir, dest
+        ):
+            raise InstallationError(
+                'Invalid script entry point name {!r}: the script would be '
+                'installed outside the scripts directory ({}).'.format(
+                    name, scripts_dir
+                )
+            )
 
 
 class PipScriptMaker(ScriptMaker):
     def make(self, specification, options=None):
         # type: (str, Dict[str, Any]) -> List[str]
-        _raise_for_invalid_entrypoint(specification)
+        _raise_for_invalid_entrypoint(specification, self.target_dir)
         return super(PipScriptMaker, self).make(specification, options)
 
 

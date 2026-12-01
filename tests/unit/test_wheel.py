@@ -524,6 +524,69 @@ class TestInstallUnpackedWheel(object):
         assert os.path.basename(wheel_path) in exc_text
         assert entrypoint in exc_text
 
+    @pytest.mark.parametrize(
+        "bad_name", ["../../outside", "..", "."]
+    )
+    @pytest.mark.parametrize(
+        "entry_point_type", ["console_scripts", "gui_scripts"]
+    )
+    def test_wheel_install_rejects_entry_point_path_traversal(
+        self, data, tmpdir, bad_name, entry_point_type
+    ):
+        """An entry point name with separators or ``..`` must not install a
+        script outside the scripts directory.
+        """
+        self.prep(data, tmpdir)
+        wheel_path = make_wheel(
+            "simple",
+            "0.1.0",
+            entry_points={
+                entry_point_type: ["{} = simple:main".format(bad_name)],
+            },
+        ).save_to_dir(tmpdir)
+        with pytest.raises(InstallationError) as e:
+            wheel.install_wheel(
+                "simple",
+                str(wheel_path),
+                scheme=self.scheme,
+                req_description="simple",
+            )
+
+        assert "outside the scripts directory" in str(e.value)
+        # Nothing was written outside the install destination.
+        assert not os.path.exists(os.path.join(str(tmpdir), "outside"))
+        assert not os.path.exists(
+            os.path.join(str(tmpdir), "dest", "outside")
+        )
+
+    @pytest.mark.parametrize(
+        "entry_point_type", ["console_scripts", "gui_scripts"]
+    )
+    def test_wheel_install_accepts_in_tree_entry_point_name(
+        self, data, tmpdir, entry_point_type
+    ):
+        """A name that stays inside the scripts directory is still installed.
+        """
+        self.prep(data, tmpdir)
+        wheel_path = make_wheel(
+            "simple",
+            "0.1.0",
+            entry_points={
+                entry_point_type: ["a/../inside = simple:main"],
+            },
+        ).save_to_dir(tmpdir)
+        wheel.install_wheel(
+            "simple",
+            str(wheel_path),
+            scheme=self.scheme,
+            req_description="simple",
+        )
+
+        # The script is installed, under a name inside the scripts directory.
+        # Windows appends an executable suffix to the generated launcher.
+        generated = os.listdir(self.scheme.scripts)
+        assert any(name.startswith('inside') for name in generated), generated
+
 
 class TestMessageAboutScriptsNotOnPATH(object):
 
@@ -706,3 +769,92 @@ class TestWheelHashCalculators(object):
         h, length = wheel.rehash(self.test_file)
         assert length == str(self.test_file_len)
         assert h == self.test_file_hash_encoded
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "pip",
+        "pip3.13",
+        "foo-bar.baz",
+        "sub/script",  # in-tree subdirectory
+        "a/../b",
+        "sub\\script",  # backslash stays in-tree on POSIX and Windows
+        " ../../inside",  # a leading space keeps it in-tree
+    ],
+)
+def test_raise_for_invalid_entrypoint_allows_in_tree(name):
+    # Names resolving to a path inside the scripts directory are accepted.
+    wheel._raise_for_invalid_entrypoint(
+        "{} = simple:main".format(name), "/srv/env/bin"
+    )
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "../outside",
+        "../../outside",
+        "a/../../outside",
+        "/etc/cron.d/outside",  # absolute path; os.path.join drops the root
+        ".",  # resolves to the scripts directory itself
+        "..",
+    ],
+)
+def test_raise_for_invalid_entrypoint_rejects_escaping(name):
+    with pytest.raises(
+        InstallationError, match="outside the scripts directory"
+    ):
+        wheel._raise_for_invalid_entrypoint(
+            "{} = simple:main".format(name), "/srv/env/bin"
+        )
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        # The vendored distlib only parses the trailing component as the
+        # script name, which escapes even though the declared name does not.
+        "a/b/..",
+        "a/b/.",
+    ],
+)
+def test_raise_for_invalid_entrypoint_rejects_escaping_parsed_name(name):
+    with pytest.raises(
+        InstallationError, match="outside the scripts directory"
+    ):
+        wheel._raise_for_invalid_entrypoint(
+            "{} = simple:main".format(name), "/srv/env/bin"
+        )
+
+
+def test_raise_for_invalid_entrypoint_allows_root(tmpdir):
+    root = os.path.splitdrive(str(tmpdir))[0] + os.sep
+    wheel._raise_for_invalid_entrypoint("pip = simple:main", root)
+    with pytest.raises(
+        InstallationError, match="outside the scripts directory"
+    ):
+        wheel._raise_for_invalid_entrypoint(". = simple:main", root)
+
+
+def test_raise_for_invalid_entrypoint_allows_doubled_slash_root():
+    # A scripts directory can have a doubled leading slash.
+    wheel._raise_for_invalid_entrypoint("pip = simple:main", "//srv/env/bin")
+    with pytest.raises(
+        InstallationError, match="outside the scripts directory"
+    ):
+        wheel._raise_for_invalid_entrypoint(
+            "../outside = simple:main", "//srv/env/bin"
+        )
+
+
+@pytest.mark.skipif(not WINDOWS, reason="drive letters only matter on Windows")
+def test_raise_for_invalid_entrypoint_rejects_other_drive():
+    # A name resolving onto a different drive is rejected, and the containment
+    # check must not raise on mismatched drives.
+    with pytest.raises(
+        InstallationError, match="outside the scripts directory"
+    ):
+        wheel._raise_for_invalid_entrypoint(
+            "D:\\outside = simple:main", "C:\\env\\bin"
+        )

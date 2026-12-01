@@ -88,6 +88,7 @@ def is_within_directory(directory, target, resolve_symlinks=False):
     # type: ((Union[str, Text]), (Union[str, Text]), bool) -> bool
     """
     Return true if the absolute path of target is within the directory
+    (including when target is equal to the directory).
 
     When ``resolve_symlinks`` is true, resolve symlinks before comparing so
     traversal through a symlink (e.g. "link/../file") is also caught.
