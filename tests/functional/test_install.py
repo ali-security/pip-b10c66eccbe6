@@ -745,7 +745,9 @@ def test_install_using_install_option_and_editable(script, tmpdir):
     """
     folder = 'script_folder'
     script.scratch_path.joinpath(folder).mkdir()
-    url = 'git+git://github.com/pypa/pip-test-package'
+    # git+git:// -> git+https://: GitHub shut down the git:// protocol
+    # (port 9418) in January 2022, so anonymous git transport can't clone.
+    url = 'git+https://github.com/pypa/pip-test-package'
     result = script.pip(
         'install', '-e', '{url}#egg=pip-test-package'
         .format(url=local_checkout(url, tmpdir)),
@@ -1482,7 +1484,9 @@ def test_install_tar_xz(script, data):
     try:
         import lzma  # noqa
     except ImportError:
-        pytest.skip("No lzma support")
+        pytest.skip(
+            "No lzma support: lzma is Python 3 stdlib, absent on Python 2/PyPy2"
+        )
     res = script.pip('install', data.packages / 'singlemodule-0.0.1.tar.xz')
     assert "Successfully installed singlemodule-0.0.1" in res.stdout, res
 
@@ -1491,7 +1495,9 @@ def test_install_tar_lzma(script, data):
     try:
         import lzma  # noqa
     except ImportError:
-        pytest.skip("No lzma support")
+        pytest.skip(
+            "No lzma support: lzma is Python 3 stdlib, absent on Python 2/PyPy2"
+        )
     res = script.pip('install', data.packages / 'singlemodule-0.0.1.tar.lzma')
     assert "Successfully installed singlemodule-0.0.1" in res.stdout, res
 

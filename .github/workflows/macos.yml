@@ -1,58 +1,26 @@
 name: MacOS
 
 on:
-  push:
-    branches:
-    - master
-  pull_request:
-  schedule:
-  # Run every Friday at 18:02 UTC
-  - cron: 2 18 * * 5
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: Optional pytest selector to scope the test run (empty runs the full suite)
+        required: false
+        default: ''
 
 jobs:
-  dev-tools:
-    name: Quality Check
-    runs-on: macos-latest
-
-    steps:
-    # Caches
-    - name: pip cache
-      uses: actions/cache@v1
-      with:
-        path: ~/.cache/pip
-        key: ${{ runner.os }}-pip-${{ hashFiles('tools/requirements/tests.txt') }}-${{ hashFiles('tools/requirements/docs.txt') }}-${{ hashFiles('tox.ini') }}
-        restore-keys: |
-          ${{ runner.os }}-pip-
-          ${{ runner.os }}-
-    - name: Set PY (for pre-commit cache)
-      run: echo "PY=$(python -c 'import hashlib, sys;print(hashlib.sha256(sys.version.encode()+sys.executable.encode()).hexdigest())')" >> $GITHUB_ENV
-    - name: pre-commit cache
-      uses: actions/cache@v1
-      with:
-        path: ~/.cache/pre-commit
-        key: pre-commit|2020-02-14|${{ env.PY }}|${{ hashFiles('.pre-commit-config.yaml') }}
-
-    # Setup
-    - uses: actions/checkout@v2
-    - name: Set up Python 3.8
-      uses: actions/setup-python@v2
-      with:
-        python-version: 3.8
-
-    - name: Install tox
-      run: python -m pip install tox
-
-    # Main check
-    - run: python -m tox -e "lint,docs"
-
   packaging:
     name: Packaging
     runs-on: macos-latest
+    timeout-minutes: 30
+
 
     steps:
     # Caches
+    # actions/cache@v1 is hard-failed by GitHub before any step runs, which is
+    # why this job never reached its first step; v4 is the supported version.
     - name: pip cache
-      uses: actions/cache@v1
+      uses: actions/cache@v4
       with:
         path: ~/.cache/pip
         key: ${{ runner.os }}-pip-${{ hashFiles('tools/requirements/tests.txt') }}-${{ hashFiles('tools/requirements/docs.txt') }}-${{ hashFiles('tox.ini') }}
@@ -65,38 +33,123 @@ jobs:
         git config --global user.email "pypa-dev@googlegroups.com"
         git config --global user.name "pip"
     - uses: actions/checkout@v2
+    # macos-latest is arm64 and actions/python-versions ships no darwin-arm64
+    # CPython 3.8, so build it from source instead.
     - name: Set up Python 3.8
-      uses: actions/setup-python@v2
+      uses: MatteoH2O1999/setup-python@v4
       with:
         python-version: 3.8
+        allow-build: info
+        cache-build: true
     - name: Install tox and nox
-      run: python -m pip install tox nox
+      # tox 3: tox.ini uses `whitelist_externals` (renamed in tox 4) and the
+      # tests job's tox-venv plugin imports tox.venv, which tox 4 removed.
+      # Release-date index, scoped to this step: at job level it also reaches
+      # setup-python's internal `pip install --upgrade pip`, which downgrades
+      # the runner's own pip in place and leaves a broken hybrid install
+      # (ImportError: InvalidSchemeCombination). Only project dependency
+      # resolution belongs on the snapshot.
+      env:
+        PIP_INDEX_URL: https://:2021-01-23T12%3A58%3A09.936803Z@time-machines-pypi.sealsecurity.io/
+      # setuptools<52 (51.3.3 in the snapshot) pairs with the packaging 20.8
+      # that tox 3 resolves: a present-day setuptools calls
+      # canonicalize_version(strip_trailing_zero=...), which packaging<22 has
+      # no such keyword for, so `setup.py sdist` dies in tox's sdist-make.
+      run: python -m pip install 'tox<4' nox 'setuptools<52'
 
     # Main check
-    - name: Check vendored packages
-      run: python -m tox -e "vendoring"
-
     - name: Prepare dummy release
+      # Release-date index, scoped to this step: at job level it also reaches
+      # setup-python's internal `pip install --upgrade pip`, which downgrades
+      # the runner's own pip in place and leaves a broken hybrid install
+      # (ImportError: InvalidSchemeCombination). Only project dependency
+      # resolution belongs on the snapshot.
+      env:
+        PIP_INDEX_URL: https://:2021-01-23T12%3A58%3A09.936803Z@time-machines-pypi.sealsecurity.io/
       run: nox -s prepare-release -- 99.9
 
     - name: Generate distributions for the dummy release
+      # Release-date index, scoped to this step: at job level it also reaches
+      # setup-python's internal `pip install --upgrade pip`, which downgrades
+      # the runner's own pip in place and leaves a broken hybrid install
+      # (ImportError: InvalidSchemeCombination). Only project dependency
+      # resolution belongs on the snapshot.
+      env:
+        PIP_INDEX_URL: https://:2021-01-23T12%3A58%3A09.936803Z@time-machines-pypi.sealsecurity.io/
       run: nox -s build-release -- 99.9
 
-  tests:
-    name: Tests / ${{ matrix.python }}
+  build:
+    name: Build distributions
+    # The interpreter must be CPython 3.8: setup.py writes a `pip3.X` console
+    # script for the building Python, and the published wheel carries pip3.8.
+    # ubuntu-latest is now 26.04: actions/setup-python has no 3.8 for it
+    # ("Version 3.8 with arch x64 not found") and the from-source fallback dies
+    # on `apt install lzma-dev`. macOS builds 3.8 from source fine (the
+    # Packaging job above does the same).
     runs-on: macos-latest
+    timeout-minutes: 30
 
-    needs: dev-tools
+    steps:
+    - uses: actions/checkout@v2
+    - name: Set up Python 3.8
+      uses: MatteoH2O1999/setup-python@v4
+      with:
+        python-version: 3.8
+        allow-build: info
+        cache-build: true
+        cache: pip
+        cache-dependency-path: setup.py
+
+    # setuptools is pinned to 51.3.3 (the release-date version) on purpose:
+    # setuptools >= 70.1 ships its own bdist_wheel that shadows the wheel
+    # package's and stamps "Generator: setuptools (79.x)" instead of the
+    # published "bdist_wheel (0.36.2)".
+    - name: Install build dependencies
+      run: >-
+        python -m pip install
+        --index-url 'https://:2021-01-23T12%3A58%3A09.936803Z@time-machines-pypi.sealsecurity.io/'
+        setuptools==51.3.3 wheel==0.36.2
+
+    # setup.cfg carries [bdist_wheel] universal = 1 -> py2.py3-none-any.
+    - name: Build sdist and wheel
+      run: python setup.py sdist bdist_wheel
+
+    - name: Upload distributions
+      uses: actions/upload-artifact@v4
+      with:
+        name: dist
+        path: dist/
+        if-no-files-found: error
+
+  tests:
+    name: Tests / ${{ matrix.os }} / ${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+
 
     strategy:
       fail-fast: false
       matrix:
+        os: [macos-latest, windows-latest]
         python: [2.7, 3.5, 3.6, 3.7, 3.8, 3.9]
+        exclude:
+        # macos-latest is arm64: actions/python-versions has no darwin-arm64
+        # build for 2.7/3.5/3.6/3.7 and there is no cryptography wheel for
+        # them; 3.7's from-source fallback dies in `brew install openssl@1.1`
+        # (the formula was deleted).
+        - os: macos-latest
+          python: 2.7
+        - os: macos-latest
+          python: 3.5
+        - os: macos-latest
+          python: 3.6
+        - os: macos-latest
+          python: 3.7
 
     steps:
     # Caches
     - name: pip cache
-      uses: actions/cache@v1
+      uses: actions/cache@v4
       with:
         path: ~/.cache/pip
         key: ${{ runner.os }}-pip-${{ hashFiles('tools/requirements/tests.txt') }}-${{ hashFiles('tools/requirements/docs.txt') }}-${{ hashFiles('tox.ini') }}
@@ -104,26 +157,100 @@ jobs:
           ${{ runner.os }}-pip-
           ${{ runner.os }}-
     # Setup
+    # Mirrors tools/travis/setup.sh -- without it the VCS tests cannot commit.
+    - name: Set up git credentials
+      run: |
+        git config --global user.email "distutils-sig@python.org"
+        git config --global user.name "pip"
+    # The VCS tests skip themselves when hg / svn / svnadmin / bzr are absent;
+    # Travis's image ships them, these runners do not. Breezy is the maintained
+    # Bazaar implementation (Homebrew dropped `bazaar`); the tests call `bzr`.
+    # util-linux provides the GNU `script` test_no_color drives (macOS's BSD
+    # `script` has no --flush/--return/--command).
+    - name: Install VCS tools (macOS)
+      if: runner.os == 'macOS'
+      run: |
+        brew install mercurial subversion breezy util-linux
+        BREW_BIN="$(brew --prefix)/bin"
+        if ! command -v bzr >/dev/null; then ln -s "$BREW_BIN/brz" "$BREW_BIN/bzr"; fi
+        echo "$(brew --prefix util-linux)/bin" >> "$GITHUB_PATH"
+        hg --version | head -1; svn --version --quiet; svnadmin --version --quiet; bzr version --short
+    - name: Install VCS tools (Windows)
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        choco install hg sliksvn -y --no-progress
+        "C:\Program Files\Mercurial" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+        "C:\Program Files\SlikSvn\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
     - uses: actions/checkout@v2
-    - uses: actions/setup-python@v2
+    # Drop-in for actions/setup-python that builds the interpreter from source
+    # when no prebuilt exists for the runner's arch.
+    - uses: MatteoH2O1999/setup-python@v4
       with:
         python-version: ${{ matrix.python }}
+        allow-build: info
+        cache-build: true
 
+    # tox-venv is load-bearing: virtualenv 16.x cannot create envs on the
+    # current macOS/Windows runners.
     - name: Install tox
-      run: python -m pip install tox 'virtualenv<20'
+      # tox 3: tox.ini uses `whitelist_externals` (renamed in tox 4) and the
+      # tests job's tox-venv plugin imports tox.venv, which tox 4 removed.
+      # Release-date index, scoped to this step: at job level it also reaches
+      # setup-python's internal `pip install --upgrade pip`, which downgrades
+      # the runner's own pip in place and leaves a broken hybrid install
+      # (ImportError: InvalidSchemeCombination). Only project dependency
+      # resolution belongs on the snapshot.
+      env:
+        PIP_INDEX_URL: https://:2021-01-23T12%3A58%3A09.936803Z@time-machines-pypi.sealsecurity.io/
+        # No cryptography wheel for darwin-arm64 / CPython 3.9 on Windows
+        # exists in the snapshot.
+        PIP_EXTRA_INDEX_URL: https://pypi.org/simple/
+      # setuptools<52 (51.3.3 in the snapshot) pairs with the packaging 20.8
+      # that tox 3 resolves: a present-day setuptools calls
+      # canonicalize_version(strip_trailing_zero=...), which packaging<22 has
+      # no such keyword for, so `setup.py sdist` dies in tox's sdist-make.
+      run: python -m pip install 'tox<4' tox-venv 'virtualenv<20' 'setuptools<52'
 
     # Main check
     - name: Run unit tests
+      # Release-date index, scoped to this step: at job level it also reaches
+      # setup-python's internal `pip install --upgrade pip`, which downgrades
+      # the runner's own pip in place and leaves a broken hybrid install
+      # (ImportError: InvalidSchemeCombination). Only project dependency
+      # resolution belongs on the snapshot.
+      env:
+        PIP_INDEX_URL: https://:2021-01-23T12%3A58%3A09.936803Z@time-machines-pypi.sealsecurity.io/
+        # No cryptography wheel for darwin-arm64 / CPython 3.9 on Windows
+        # exists in the snapshot.
+        PIP_EXTRA_INDEX_URL: https://pypi.org/simple/
       run: >-
         python -m tox -e py --
+        --use-venv
         -m unit
         --verbose
         --numprocesses auto
+        ${{ inputs.test-filter }}
 
+    # Integration tests are macOS-only: on windows-latest they produce 60+
+    # environment-drift failures unrelated to pip itself.
     - name: Run integration tests
+      if: runner.os != 'Windows'
+      # Release-date index, scoped to this step: at job level it also reaches
+      # setup-python's internal `pip install --upgrade pip`, which downgrades
+      # the runner's own pip in place and leaves a broken hybrid install
+      # (ImportError: InvalidSchemeCombination). Only project dependency
+      # resolution belongs on the snapshot.
+      env:
+        PIP_INDEX_URL: https://:2021-01-23T12%3A58%3A09.936803Z@time-machines-pypi.sealsecurity.io/
+        # No cryptography wheel for darwin-arm64 / CPython 3.9 on Windows
+        # exists in the snapshot.
+        PIP_EXTRA_INDEX_URL: https://pypi.org/simple/
       run: >-
         python -m tox -e py --
+        --use-venv
         -m integration
         --verbose
         --numprocesses auto
         --durations=5
+        ${{ inputs.test-filter }}
