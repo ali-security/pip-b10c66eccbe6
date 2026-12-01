@@ -414,7 +414,53 @@ class TestUnpackArchives(object):
     (('parent/', 'parent/sub'), True),
     # Test target outside parent
     (('parent/', 'parent/../sub'), False),
+    # Test target sub-string of parent
+    (('parent/child', 'parent/childfoo'), False),
+    # Test a sibling whose name merely starts with the parent's name: it is
+    # outside the parent, and only a separator-aware comparison catches it.
+    (('parent', 'parent-evil'), False),
+    # Test target equal to the directory
+    (('/srv/env/bin', '/srv/env/bin'), True),
+    # Test target within a doubled-slash directory
+    (('//srv/env/bin', '//srv/env/bin/pip'), True),
+    # Test target outside a doubled-slash directory
+    (('//srv/env/bin', '//srv/env/outside'), False),
+    # Test target on a different drive
+    (('C:\\env\\bin', 'D:\\outside'), False),
 ])
 def test_is_within_directory(args, expected):
     result = is_within_directory(*args)
     assert result == expected
+
+
+@pytest.mark.parametrize('resolve_symlinks', [False, True])
+def test_is_within_root(tmpdir, resolve_symlinks):
+    tmpdir = str(tmpdir)
+    anchor = os.path.splitdrive(tmpdir)[0] + os.sep
+    assert is_within_directory(
+        anchor, tmpdir, resolve_symlinks=resolve_symlinks
+    )
+    assert is_within_directory(
+        anchor, anchor, resolve_symlinks=resolve_symlinks
+    )
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='POSIX doubled-slash root')
+@pytest.mark.parametrize('resolve_symlinks', [False, True])
+def test_is_within_doubled_slash_root(resolve_symlinks):
+    assert is_within_directory(
+        '//', '//share/file', resolve_symlinks=resolve_symlinks
+    )
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='Windows path roots')
+@pytest.mark.parametrize('directory, target, expected', [
+    ('C:\\', 'C:\\share\\file', True),
+    ('C:\\', 'D:\\share\\file', False),
+    ('C:\\', '\\\\server\\share\\file', False),
+    ('\\\\server\\share\\', '\\\\server\\share\\file', True),
+    ('\\\\server\\share\\', '\\\\server\\other\\file', False),
+    ('\\\\server\\share\\', '\\\\other\\share\\file', False),
+])
+def test_is_within_windows_root(directory, target, expected):
+    assert is_within_directory(directory, target) == expected
